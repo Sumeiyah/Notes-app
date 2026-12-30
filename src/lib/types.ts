@@ -14,6 +14,9 @@ export interface NoteRow {
   salt: string | null
   media: MediaItem[]
   updated_at: string
+  created_at?: string
 }
 
-export type NoteSummary = Pick<NoteRow, 'id' | 'title' | 'body' | 'locked' | 'updated_at'>
+export type NoteSummary = Pick<NoteRow, 'id' | 'title' | 'body' | 'locked'> & {
+  date: string // the day the note was created
+}

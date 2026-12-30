@@ -31,18 +31,27 @@ async function rewriteMedia(note: NoteRow, transform: Transform): Promise<MediaI
   return out
 }
 
+// Newest note first, by the day it was created. Editing a note does not move it.
+async function listNotes(column: 'created_at' | 'updated_at') {
+  const { data, error } = await supabase
+    .from('notes')
+    .select(`id,title,body,locked,date:${column}`)
+    .order(column, { ascending: false })
+  return { data: data as NoteSummary[] | null, error }
+}
+
 export function useNotes() {
   const [notes, setNotes] = useState<NoteSummary[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
 
   const refresh = useCallback(async () => {
-    const { data, error } = await supabase
-      .from('notes')
-      .select('id,title,body,locked,updated_at')
-      .order('updated_at', { ascending: false })
+    let { data, error } = await listNotes('created_at')
+    // 42703 = the table has no created_at column. Then updated_at does the same job,
+    // because editing a note no longer changes it.
+    if (error?.code === '42703') ({ data, error } = await listNotes('updated_at'))
     if (error) setError(error.message)
-    else setNotes(data as NoteSummary[])
+    else setNotes(data ?? [])
     setLoading(false)
   }, [])
 
@@ -76,7 +85,7 @@ export function useNotes() {
       : { ...fields }
     const { error } = await supabase
       .from('notes')
-      .update({ ...content, updated_at: new Date().toISOString() })
+      .update(content)
       .eq('id', id)
     if (error) setError(error.message)
     await refresh()
@@ -85,7 +94,7 @@ export function useNotes() {
   async function updateMedia(id: string, media: MediaItem[]) {
     const { error } = await supabase
       .from('notes')
-      .update({ media, updated_at: new Date().toISOString() })
+      .update({ media })
       .eq('id', id)
     if (error) setError(error.message)
     await refresh()

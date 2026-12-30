@@ -1,7 +1,5 @@
-// Finds the character position in a textarea that sits under a screen point.
-// It builds an invisible copy of the text so the browser can measure where each character is drawn.
-export function caretAt(el: HTMLTextAreaElement, x: number, y: number): { pos: number; top: number } {
-  const r = el.getBoundingClientRect()
+// An invisible copy of a textarea, so the browser can measure where its text is drawn.
+function makeMirror(el: HTMLTextAreaElement, r: DOMRect) {
   const cs = getComputedStyle(el)
   const mirror = document.createElement('div')
   for (const p of [
@@ -19,6 +17,13 @@ export function caretAt(el: HTMLTextAreaElement, x: number, y: number): { pos: n
     whiteSpace: 'pre-wrap',
     overflowWrap: 'break-word',
   })
+  return { mirror, cs }
+}
+
+// Finds the character position in a textarea that sits under a screen point.
+export function caretAt(el: HTMLTextAreaElement, x: number, y: number): { pos: number; top: number } {
+  const r = el.getBoundingClientRect()
+  const { mirror, cs } = makeMirror(el, r)
   const text = document.createTextNode(el.value || ' ')
   mirror.appendChild(text)
   document.body.appendChild(mirror)
@@ -55,4 +60,23 @@ export function caretAt(el: HTMLTextAreaElement, x: number, y: number): { pos: n
 
   mirror.remove()
   return { pos, top }
+}
+
+// Scrolls the page just enough to keep the line being written in view,
+// below the top bar and above the on-screen keyboard.
+export function scrollToCaret(el: HTMLTextAreaElement, pos: number) {
+  const { mirror } = makeMirror(el, el.getBoundingClientRect())
+  const mark = document.createElement('span')
+  mark.textContent = '\u200b'
+  mirror.append(el.value.slice(0, pos), mark)
+  document.body.appendChild(mirror)
+  const caret = mark.getBoundingClientRect()
+  mirror.remove()
+
+  const view = window.visualViewport
+  const viewTop = view?.offsetTop ?? 0
+  const top = viewTop + 80
+  const bottom = viewTop + (view?.height ?? window.innerHeight) - 110
+  if (caret.bottom > bottom) window.scrollBy(0, caret.bottom - bottom)
+  else if (caret.top < top) window.scrollBy(0, caret.top - top)
 }

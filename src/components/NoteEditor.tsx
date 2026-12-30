@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   AudioLines,
   Camera,
@@ -16,7 +16,7 @@ import {
 import { useAuth } from '../context/AuthContext'
 import { useRecorder } from '../hooks/useRecorder'
 import { useDictation } from '../hooks/useDictation'
-import { caretAt } from '../lib/caret'
+import { caretAt, scrollToCaret } from '../lib/caret'
 import { removeMedia, uploadMedia } from '../lib/media'
 import MediaView from './MediaView'
 import CameraDialog from './CameraDialog'
@@ -66,20 +66,24 @@ function initialBlocks(note: NoteRow): string[] {
 
 function AutoText(props: {
   value: string
-  onChange: (v: string) => void
+  onChange: (v: string, pos: number) => void
   onCursor: (pos: number) => void
   reg: (el: HTMLTextAreaElement | null) => void
   placeholder?: string
   last?: boolean
 }) {
   const ref = useRef<HTMLTextAreaElement | null>(null)
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = ref.current
-    if (el) {
-      el.style.height = 'auto'
-      el.style.height = el.scrollHeight + 'px'
-    }
-  }, [props.value])
+    const page = el?.parentElement
+    if (!el || !page) return
+    // Hold the page at its height while measuring. Otherwise it shrinks for a moment
+    // and the browser jumps back up to the first paragraph.
+    page.style.minHeight = page.offsetHeight + 'px'
+    el.style.height = 'auto'
+    el.style.height = el.scrollHeight + 'px'
+    page.style.minHeight = ''
+  }, [props.value, props.last])
   return (
     <textarea
       ref={(el) => {
@@ -93,9 +97,9 @@ function AutoText(props: {
       }
       placeholder={props.placeholder}
       value={props.value}
-      onChange={(e) => props.onChange(e.target.value)}
+      onChange={(e) => props.onChange(e.target.value, e.target.selectionStart)}
       onSelect={(e) => props.onCursor(e.currentTarget.selectionStart)}
-      onFocus={(e) => props.onCursor(e.currentTarget.selectionStart)}
+      onBlur={(e) => props.onCursor(e.currentTarget.selectionStart)}
     />
   )
 }
@@ -120,6 +124,10 @@ export default function NoteEditor({ note, cryptoKey, onSave, onMediaChange, onD
   const latest = useRef<Fields>({ title: note.title, body: serialize(blocks) })
   const dirty = useRef(false)
   const timer = useRef<number>(0)
+  const follow = useRef(false) // scroll to the cursor after the next change
+  const uploading = useRef(false)
+  const leaving = useRef(false)
+  const gone = useRef(false)
   const fileRef = useRef<HTMLInputElement>(null)
 
   async function flush() {
@@ -144,26 +152,41 @@ export default function NoteEditor({ note, cryptoKey, onSave, onMediaChange, onD
     edit({ body: serialize(next) })
   }
 
+  // After typing or speaking, keep the cursor in its place and in view.
+  useLayoutEffect(() => {
+    if (!follow.current) return
+    follow.current = false
+    const { i, pos } = cursor.current
+    const el = taRefs.current.get(i)
+    if (!el) return
+    if (document.activeElement === el && el.selectionStart !== pos) el.setSelectionRange(pos, pos)
+    scrollToCaret(el, pos)
+  }, [blocks])
+
   // If you leave the note while a save is pending, save it first.
   useEffect(() => {
+    gone.current = false
     return () => {
+      gone.current = true
       window.clearTimeout(timer.current)
       if (dirty.current) onSave(note.id, latest.current)
     }
   }, [])
 
-  async function attach(blob: Blob) {
-    if (!user) return
+  // Adds one file to the note. Returns an error message if it did not work.
+  async function attach(blob: Blob, count = ''): Promise<string | null> {
+    if (!user) return 'Not signed in'
     const isAudio = blob.type.startsWith('audio')
-    setStatus('Uploading… 0%')
+    setStatus(`Uploading${count}… 0%`)
     try {
-      const up = await uploadMedia(user.id, note.id, blob, cryptoKey, (p) => setStatus(`Uploading… ${p}%`))
+      const up = await uploadMedia(user.id, note.id, blob, cryptoKey, (p) => setStatus(`Uploading${count}… ${p}%`))
       const item: MediaItem = { ...up, w: isAudio ? 100 : 70 }
       mediaRef.current = [...mediaRef.current, item]
       setMedia(mediaRef.current)
       await onMediaChange(note.id, mediaRef.current)
 
       // Insert at the cursor: split the text block there and put the attachment between.
+      for (const el of taRefs.current.values()) el.blur() // remembers the cursor
       const cur = blocksRef.current
       const c = cursor.current
       const i = c.i % 2 === 0 && c.i < cur.length ? c.i : cur.length - 1
@@ -172,9 +195,37 @@ export default function NoteEditor({ note, cryptoKey, onSave, onMediaChange, onD
       cursor.current = { i: i + 2, pos: 0 }
       setSelected(idOf(item))
       await flush()
+      return null
     } catch (e) {
-      setStatus('Upload failed: ' + (e instanceof Error ? e.message : 'unknown error'))
+      const reason = e instanceof Error ? e.message : 'unknown error'
+      setStatus('Upload failed: ' + reason)
+      return reason
     }
+  }
+
+  // Adds several files, one after another, in the order they were chosen.
+  async function attachAll(files: File[]) {
+    if (!files.length) return
+    if (uploading.current) return alert('Please wait until the current files have finished uploading.')
+    uploading.current = true
+    const failed: string[] = []
+    for (let n = 0; n < files.length && !gone.current; n++) {
+      const reason = await attach(files[n], files.length > 1 ? ` ${n + 1} of ${files.length}` : '')
+      if (reason) failed.push(`${files[n].name}: ${reason}`)
+    }
+    uploading.current = false
+    if (failed.length) alert('These files could not be added:\n\n' + failed.join('\n'))
+  }
+
+  // Before leaving, let the last spoken words arrive. Pressing Back again leaves at once.
+  async function goBack() {
+    if (uploading.current && !confirm('Files are still uploading. If you leave now, the rest will not be added. Leave anyway?')) return
+    if (!leaving.current) {
+      leaving.current = true
+      await dictation.finish()
+      if (gone.current) return
+    }
+    onBack()
   }
 
   async function detach(item: MediaItem) {
@@ -293,12 +344,16 @@ export default function NoteEditor({ note, cryptoKey, onSave, onMediaChange, onD
     window.addEventListener('pointercancel', up)
   }
 
-  const { recording, seconds, levels, start, stop } = useRecorder(attach)
+  const { recording, seconds, levels, start, stop } = useRecorder((blob) => void attach(blob))
 
   // Puts dictated words into the note where the cursor was.
   function insertText(text: string) {
     if (!text) return
     const cur = blocksRef.current
+    // Ask the page where the cursor is now; it may have moved since we last heard.
+    for (const [i, el] of taRefs.current) {
+      if (el === document.activeElement) cursor.current = { i, pos: el.selectionStart }
+    }
     const c = cursor.current
     const i = c.i % 2 === 0 && c.i < cur.length ? c.i : cur.length - 1
     const pos = Math.min(c.pos, cur[i].length)
@@ -307,10 +362,11 @@ export default function NoteEditor({ note, cryptoKey, onSave, onMediaChange, onD
     const next = [...cur]
     next[i] = before + spacer + text + cur[i].slice(pos)
     cursor.current = { i, pos: pos + spacer.length + text.length }
+    follow.current = true
     updateBlocks(next)
   }
 
-  const dictation = useDictation(insertText)
+  const dictation = useDictation({ onText: insertText, onFailedAudio: (blob) => void attach(blob) })
 
   function chooseAdd(it: AddItem) {
     setMenu(null)
@@ -343,7 +399,9 @@ export default function NoteEditor({ note, cryptoKey, onSave, onMediaChange, onD
               if (el) taRefs.current.set(i, el)
               else taRefs.current.delete(i)
             }}
-            onChange={(v) => {
+            onChange={(v, pos) => {
+              cursor.current = { i, pos }
+              follow.current = true
               const next = [...blocksRef.current]
               next[i] = v
               updateBlocks(next)
@@ -388,9 +446,9 @@ export default function NoteEditor({ note, cryptoKey, onSave, onMediaChange, onD
   }
 
   return (
-    <div className="pb-24">
+    <div className="pb-[50vh]">
       <div className="sticky top-0 z-10 flex items-center gap-1 border-b border-white/10 bg-app px-2 py-2">
-        <button className={iconBtn} aria-label="Back" onClick={onBack}>
+        <button className={iconBtn} aria-label="Back" onClick={goBack}>
           <ChevronLeft size={28} strokeWidth={1.75} />
         </button>
         <input
@@ -452,15 +510,16 @@ export default function NoteEditor({ note, cryptoKey, onSave, onMediaChange, onD
       <input
         ref={fileRef}
         type="file"
+        multiple
         hidden
-        onChange={async (e) => {
-          const file = e.target.files?.[0]
+        onChange={(e) => {
+          const files = [...(e.target.files ?? [])]
           e.target.value = ''
-          if (file) await attach(file)
+          attachAll(files)
         }}
       />
 
-      {showCamera && <CameraDialog onCapture={attach} onClose={() => setShowCamera(false)} />}
+      {showCamera && <CameraDialog onCapture={(blob) => void attach(blob)} onClose={() => setShowCamera(false)} />}
 
       {drop && (
         <div
@@ -477,17 +536,21 @@ export default function NoteEditor({ note, cryptoKey, onSave, onMediaChange, onD
         </div>
       )}
 
-      {dictation.listening && !recording && (
+      {(dictation.listening || dictation.working) && !recording && (
         <div className="fixed bottom-6 left-1/2 z-40 flex w-[320px] max-w-[92vw] -translate-x-1/2 items-center gap-3 rounded-full bg-card py-1.5 pl-4 pr-1.5 shadow-xl ring-1 ring-white/10">
           <span className="h-2.5 w-2.5 shrink-0 animate-pulse rounded-full bg-red-500" />
-          <span className="min-w-0 flex-1 truncate text-sm text-white/70">{dictation.interim || 'Listening…'}</span>
-          <button
-            aria-label="Stop voice typing"
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-white text-black"
-            onClick={dictation.stop}
-          >
-            <Square size={13} fill="currentColor" />
-          </button>
+          <span className="min-w-0 flex-1 truncate text-sm text-white/70">{dictation.label}</span>
+          {dictation.listening ? (
+            <button
+              aria-label="Stop voice typing"
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-white text-black"
+              onClick={dictation.stop}
+            >
+              <Square size={13} fill="currentColor" />
+            </button>
+          ) : (
+            <span className="h-9" />
+          )}
         </div>
       )}
 

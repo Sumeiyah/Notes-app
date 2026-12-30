@@ -176,7 +176,7 @@ export default function NoteList({
             <span>{sizeText(storageUsed)} of 1 GB used</span>
           </div>
         )}
-        <span>Date modified ↓</span>
+        <span>Date created ↓</span>
       </div>
 
       {notes.length === 0 && (
@@ -232,7 +232,7 @@ export default function NoteList({
               <p className="mt-1.5 line-clamp-2 break-words text-sm font-semibold sm:text-base">
                 {n.title || (n.locked ? 'Locked note' : 'Untitled')}
               </p>
-              <p className="text-xs text-muted sm:text-sm">{fmt(n.updated_at)}</p>
+              <p className="text-xs text-muted sm:text-sm">{fmt(n.date)}</p>
             </button>
           )
         })}

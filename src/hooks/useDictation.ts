@@ -158,14 +158,24 @@ export function useDictation(handlers: Handlers) {
       return
     }
     let wanted = true
+    let live = '' // words heard but not confirmed yet
+    let failures = 0 // lost connections in a row, without hearing anything in between
+    let lastHeard = Date.now()
+    let retry = 0
     const r = new SpeechRec()
     r.continuous = true
     r.interimResults = true
     r.lang = navigator.language || 'en-US'
     const idle = 'Listening… (basic)'
 
+    r.onstart = () => {
+      lastHeard = Date.now()
+      setMessage(idle)
+    }
     r.onresult = (e: any) => {
-      let live = ''
+      failures = 0
+      lastHeard = Date.now()
+      live = ''
       for (let i = e.resultIndex; i < e.results.length; i++) {
         const text: string = e.results[i][0].transcript
         if (e.results[i].isFinal) h.current.onText(text.trim())
@@ -175,42 +185,67 @@ export function useDictation(handlers: Handlers) {
     }
     r.onerror = (e: any) => {
       if (e.error === 'no-speech' || e.error === 'aborted') return
+      if (e.error === 'network' && ++failures < 4) return // onend connects again
       wanted = false
       if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
         alert('Microphone permission is blocked. Allow it in the browser address bar and try again.')
       } else if (e.error === 'network') {
-        alert('Voice typing needs an internet connection.')
+        alert('Voice typing has STOPPED. This browser could not reach its speech service. Press the microphone to try again.')
       } else {
-        alert('Voice typing stopped: ' + e.error)
+        alert('Voice typing has STOPPED: ' + e.error)
       }
     }
+
+    // Sometimes the browser goes deaf without saying so. Start fresh after a long silence.
+    const watch = window.setInterval(() => {
+      if (wanted && !retry && Date.now() - lastHeard > 12_000) {
+        lastHeard = Date.now()
+        r.stop()
+      }
+    }, 1000)
+
     ended.current = new Promise<void>((resolve) => {
-      r.onend = () => {
-        if (wanted) {
-          // The browser stops after a pause; start again until you press stop.
-          try {
-            r.start()
-            return
-          } catch {
-            wanted = false
-          }
-        }
+      const close = () => {
+        window.clearInterval(watch)
+        window.clearTimeout(retry)
         session.current = null
         setListening(false)
         resolve()
       }
+      const again = () => {
+        retry = 0
+        try {
+          r.start()
+        } catch {
+          wanted = false
+          close()
+          alert('Voice typing has STOPPED. Press the microphone to try again.')
+        }
+      }
+      r.onend = () => {
+        // Keep words that were heard but never confirmed.
+        if (live.trim() && alive.current) h.current.onText(live.trim())
+        live = ''
+        if (!wanted) return close()
+        // The browser stops after a pause or a lost connection; start again until you press stop.
+        if (failures === 0) return again()
+        setMessage('Reconnecting… please wait')
+        retry = window.setTimeout(again, failures * 700)
+      }
+      session.current = {
+        stop: () => {
+          wanted = false
+          if (retry) close()
+          else r.stop()
+        },
+        cancel: () => {
+          wanted = false
+          if (retry) close()
+          else r.abort()
+        },
+      }
     })
 
-    session.current = {
-      stop: () => {
-        wanted = false
-        r.stop()
-      },
-      cancel: () => {
-        wanted = false
-        r.abort()
-      },
-    }
     r.start()
     setMessage(idle)
     setListening(true)
